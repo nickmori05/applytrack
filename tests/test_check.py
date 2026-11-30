@@ -330,6 +330,51 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(report.problems, ())
         self.assertEqual((report.applications, report.status_changes, report.notes), (1, 1, 1))
 
+    def test_setting_the_current_status_again_records_nothing_to_repeat(self):
+        application_id = applytrack.add_application(self.connection, "Example", "Engineer",
+                                                    applied_on="2026-09-01")
+        applytrack.update_application(self.connection, application_id, "interviewing", changed_on="2026-09-05")
+        applytrack.update_application(self.connection, application_id, "interviewing")
+        report = check_database(self.connection)
+        self.assertEqual(report.problems, ())
+        self.assertEqual(report.status_changes, 1)
+
+    def test_repeated_status_is_reported_in_the_order_the_changes_were_entered(self):
+        self.connection.executemany(
+            "INSERT INTO applications (id, company, role, status, applied_on) VALUES (?, ?, ?, ?, ?)",
+            (
+                (1, "Example", "Engineer", "rejected", "2026-09-01"),
+                (2, "Other", "Analyst", "offer", "2026-09-01"),
+            ),
+        )
+        self.connection.executemany(
+            "INSERT INTO status_changes (id, application_id, status, changed_on) VALUES (?, ?, ?, ?)",
+            (
+                (1, 1, "interviewing", "2026-09-05"),
+                (2, 2, "offer", "2026-09-06"),
+                (3, 1, "interviewing", "2026-09-05"),
+                (4, 1, "rejected", "2026-09-10"),
+                (5, 1, "rejected", "not-a-date"),
+            ),
+        )
+        self.connection.commit()
+        before = self.rows()
+        report = check_database(self.connection)
+        self.assertEqual(report.problems, (
+            "Status change 3 of application 1 repeats status interviewing, which status change 1 already recorded.",
+            'Status change 5 of application 1 has change date "not-a-date", which is not a valid date.',
+            "Status change 5 of application 1 repeats status rejected, which status change 4 already recorded.",
+        ))
+        self.assertEqual(self.rows(), before)
+        code, output, errors = run_cli(self.database, "check")
+        self.assertEqual((code, errors), (1, ""))
+        self.assertIn(
+            "Status change 3 of application 1 repeats status interviewing, "
+            "which status change 1 already recorded.",
+            output,
+        )
+        self.assertTrue(output.endswith("3 problems found.\n"))
+
     def test_check_sees_an_open_transaction_without_ending_it(self):
         self.connection.execute("BEGIN")
         self.connection.execute(
