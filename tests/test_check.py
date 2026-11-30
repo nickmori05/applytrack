@@ -36,6 +36,7 @@ PROBLEMS = (
     'Status change 2 of application 2 has change date "not-a-date", which is not a valid date.',
     "Status change 3 of application 2 is dated 2026-08-01, before its submission date (2026-09-01).",
     "Status change 5 of application 2 is dated 2026-09-10, before status change 4 dated 2026-09-15.",
+    "Application 2 has status applied, but the last status change entered for it (5) is interviewing.",
     "Note 1 refers to application 99, which does not exist.",
     'Note 2 of application 2 has date "09-01-2026", which is not a valid date.',
     "Note 3 of application 2 is blank.",
@@ -273,6 +274,61 @@ class CheckTests(unittest.TestCase):
     def rows(self):
         tables = ("applications", "status_changes", "notes")
         return {table: self.connection.execute(f"SELECT * FROM {table} ORDER BY id").fetchall() for table in tables}
+
+    def test_imported_status_without_history_is_not_a_disagreement(self):
+        applytrack.import_csv(self.connection, io.StringIO(
+            "company,role,status,applied_on\nExample,Engineer,rejected,2026-09-01\n"
+        ))
+        report = check_database(self.connection)
+        self.assertEqual(report.problems, ())
+        self.assertEqual((report.applications, report.status_changes), (1, 0))
+
+    def test_returning_to_an_earlier_status_is_not_a_disagreement(self):
+        application_id = applytrack.add_application(self.connection, "Example", "Engineer",
+                                                    applied_on="2026-09-01")
+        applytrack.update_application(self.connection, application_id, "interviewing", changed_on="2026-09-05")
+        applytrack.update_application(self.connection, application_id, "offer", changed_on="2026-09-12")
+        applytrack.update_application(self.connection, application_id, "interviewing", changed_on="2026-09-20")
+        self.assertEqual(check_database(self.connection).problems, ())
+
+    def test_saved_status_must_match_the_last_change_entered(self):
+        first = applytrack.add_application(self.connection, "Example", "Engineer", applied_on="2026-09-01")
+        applytrack.update_application(self.connection, first, "interviewing", changed_on="2026-09-05")
+        applytrack.update_application(self.connection, first, "offer", changed_on="2026-09-12")
+        second = applytrack.add_application(self.connection, "Other", "Analyst", applied_on="2026-09-02")
+        applytrack.import_csv(self.connection, io.StringIO(
+            "company,role,status,applied_on\nImported,Engineer,rejected,2026-09-03\n"
+        ))
+        self.connection.execute("UPDATE applications SET status = 'withdrawn' WHERE id = ?", (first,))
+        self.connection.commit()
+        before = self.rows()
+        report = check_database(self.connection)
+        self.assertEqual(report.problems, (
+            "Application 1 has status withdrawn, but the last status change entered for it (2) is offer.",
+        ))
+        self.assertEqual(self.rows(), before)
+        self.assertFalse(self.connection.in_transaction)
+        other = self.connection.execute("SELECT status FROM applications WHERE id = ?", (second,)).fetchone()
+        self.assertEqual(other["status"], "applied")
+        code, output, errors = run_cli(self.database, "check")
+        self.assertEqual((code, errors), (1, ""))
+        self.assertIn("Application 1 has status withdrawn, but the last status change entered for it (2) is offer.",
+                      output)
+        self.assertTrue(output.endswith("1 problem found.\n"))
+
+    def test_restored_backup_of_recorded_history_has_no_problems(self):
+        application_id = applytrack.add_application(self.connection, "Example", "Engineer", applied_on="2026-09-01")
+        applytrack.update_application(self.connection, application_id, "interviewing", changed_on="2026-09-12")
+        applytrack.add_note(self.connection, application_id, "Recruiter call with Sam.", "2026-09-03")
+        text = io.StringIO()
+        applytrack.write_backup(applytrack.snapshot(self.connection), text)
+        restored = applytrack.connect(self.database.with_name("restored.sqlite3"))
+        self.addCleanup(restored.close)
+        records, last_id = applytrack.read_backup(io.StringIO(text.getvalue()))
+        applytrack.restore_backup(restored, records, last_id)
+        report = check_database(restored)
+        self.assertEqual(report.problems, ())
+        self.assertEqual((report.applications, report.status_changes, report.notes), (1, 1, 1))
 
     def test_check_sees_an_open_transaction_without_ending_it(self):
         self.connection.execute("BEGIN")

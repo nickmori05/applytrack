@@ -3,10 +3,11 @@
 ``check_database`` reports problems the other commands cannot create: a blank
 name or note, a status that is not one of the five, a date that is not a real
 day, a status change dated before the submission or before a change entered
-earlier, or a status change or note whose application is gone. It also runs
-SQLite's own integrity check. A follow-up from before it had to fall on or
-after the submission date is kept, and so is a status with no history, which is
-how an import or an older database looks.
+earlier, a saved status that is not the last status change entered for that
+application, or a status change or note whose application is gone. It also
+runs SQLite's own integrity check. A follow-up from before it had to fall on
+or after the submission date is kept, and so is a status with no history,
+which is how an import or an older database looks.
 """
 
 import sqlite3
@@ -79,8 +80,13 @@ def _report(connection: sqlite3.Connection) -> Report:
     for application in applications:
         problems.extend(_application_problems(application))
     previous: dict[int, tuple[int, str]] = {}
+    # The last change entered for each application, whether or not its date is valid.
+    # ``update`` saves that status on the application in the same write.
+    entered: dict[int, tuple[int, object]] = {}
     for change in changes:
         problems.extend(_change_problems(change, by_id, previous))
+        entered[change["application_id"]] = (change["id"], change["status"])
+    problems.extend(_status_disagreements(applications, entered))
     for note in notes:
         problems.extend(_note_problems(note, by_id))
     return Report(schema_version(connection), len(applications), len(changes), len(notes), tuple(problems))
@@ -160,6 +166,21 @@ def _change_problems(
             f"before status change {earlier[0]} dated {earlier[1]}."
         )
     previous[application_id] = (change_id, changed_on)
+    return problems
+
+
+def _status_disagreements(
+    applications: list[sqlite3.Row], entered: dict[int, tuple[int, object]]
+) -> list[str]:
+    problems = []
+    for application in applications:
+        last = entered.get(application["id"])
+        if last is None or last[1] == application["status"]:
+            continue
+        problems.append(
+            f"Application {application['id']} has status {application['status']}, but the last status "
+            f"change entered for it ({last[0]}) is {last[1]}."
+        )
     return problems
 
 
