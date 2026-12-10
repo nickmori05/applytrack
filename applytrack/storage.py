@@ -2,6 +2,8 @@
 
 Every function takes an open connection from ``connect``. Writes run inside a
 transaction, and invalid input raises ValueError before anything is saved.
+``connect`` records the schema version and refuses a database written by a
+newer ApplyTrack, leaving that file unchanged.
 """
 
 from collections.abc import Callable, Iterable
@@ -78,6 +80,25 @@ UPGRADES = (
 )
 
 
+# Bumped when the schema changes. Stored in SQLite's user_version. Version 0 is
+# a database from before versions were recorded; the upgrades above still decide
+# what it needs. A higher version was written by a newer ApplyTrack.
+SCHEMA_VERSION = 1
+
+
+def schema_version(connection: sqlite3.Connection) -> int:
+    """Return the database's schema version, or 0 if it predates schema versions."""
+    return connection.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _stamp_schema_version(connection: sqlite3.Connection) -> None:
+    # The header write does not accept a bound parameter. It follows the upgrades
+    # and their commits, so a failed upgrade is not recorded as the current schema.
+    if connection.in_transaction:
+        connection.commit()
+    connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
 def _upgrade(
     connection: sqlite3.Connection,
     needed: Callable[[sqlite3.Connection], bool],
@@ -99,14 +120,24 @@ def _upgrade(
 def connect(database: Path) -> sqlite3.Connection:
     """Open ``database``, creating it and its folder if needed.
 
-    Databases created by earlier versions are upgraded in place first. If an
-    upgrade fails, the connection is closed and the error is raised with the
-    database left as it was. Rows are returned as ``sqlite3.Row`` objects.
+    Databases created by earlier versions are upgraded in place first, then
+    marked with ``SCHEMA_VERSION``. A database marked with a newer version is
+    refused and left as it was, so an older ApplyTrack does not guess at a
+    schema it does not know. If an upgrade fails, the connection is closed and
+    the error is raised with the database left as it was. Rows are returned as
+    ``sqlite3.Row`` objects.
     """
     database.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(database)
     connection.row_factory = sqlite3.Row
     connection.create_function("casefold", 1, str.casefold, deterministic=True)
+    version = schema_version(connection)
+    if version > SCHEMA_VERSION:
+        connection.close()
+        raise ValueError(
+            f"This database was written by a newer ApplyTrack (schema version {version}); "
+            f"this one uses schema version {SCHEMA_VERSION}. Update ApplyTrack before opening it."
+        )
     _create_table(connection, "applications")
     connection.commit()
     for needed, apply in UPGRADES:
@@ -116,6 +147,12 @@ def connect(database: Path) -> sqlite3.Connection:
             except BaseException:
                 connection.close()
                 raise
+    if version < SCHEMA_VERSION:
+        try:
+            _stamp_schema_version(connection)
+        except BaseException:
+            connection.close()
+            raise
     return connection
 
 
@@ -402,6 +439,66 @@ def add_note(
     if note_id is None:
         raise ValueError(f"Application {application_id} does not exist.")
     return note_id
+
+
+def find_note(connection: sqlite3.Connection, application_id: int, number: int) -> sqlite3.Row:
+    """Return note ``number`` of an application, counting from 1 in the order ``notes ID`` shows.
+
+    Raises ValueError if the application or the note does not exist.
+    """
+    note = notes.numbered_note(connection, application_id, number)
+    if note is None:
+        get_application(connection, application_id)
+        raise ValueError(f"Application {application_id} has no note {number}.")
+    return note
+
+
+def edit_note(
+    connection: sqlite3.Connection,
+    application_id: int,
+    number: int,
+    body: str | None = None,
+    noted_on: str | None = None,
+) -> int:
+    """Replace the text, the date, or both of an application's note ``number``.
+
+    The values follow the rules of ``add_note``. Notes are ordered by date, so a
+    new date can move the note; its number afterwards is returned. Raises
+    ValueError if nothing is requested, a value is invalid, or the note does not exist.
+    """
+    if body is None and noted_on is None:
+        raise ValueError("Choose new note text, a new date, or both.")
+    if body is not None:
+        body = nonempty(body, "Note")
+    if noted_on is not None:
+        noted_on = past_date(noted_on, "Note date")
+    with connection:
+        # Take the write lock before finding the note, so the number still refers to it.
+        connection.execute("BEGIN IMMEDIATE")
+        note = find_note(connection, application_id, number)
+        connection.execute(
+            "UPDATE notes SET body = coalesce(?, body), noted_on = coalesce(?, noted_on) WHERE id = ?",
+            (body, noted_on, note["id"]),
+        )
+        return notes.note_number(connection, application_id, note["id"])
+
+
+def delete_note(
+    connection: sqlite3.Connection, application_id: int, number: int, *, expected_id: int | None = None
+) -> None:
+    """Permanently remove an application's note ``number``; later notes move up one number.
+
+    ``expected_id`` is the row ID of the note the caller showed for confirmation,
+    from ``find_note``. If the number now refers to a different note, for example
+    because another command added one, nothing is deleted. Raises ValueError if the
+    note does not exist or has changed.
+    """
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        note = find_note(connection, application_id, number)
+        if expected_id is not None and note["id"] != expected_id:
+            raise ValueError(f"Note {number} of application {application_id} changed; run notes and try again.")
+        connection.execute("DELETE FROM notes WHERE id = ?", (note["id"],))
 
 
 def delete_application(connection: sqlite3.Connection, application_id: int) -> None:
