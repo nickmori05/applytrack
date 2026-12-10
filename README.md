@@ -12,9 +12,10 @@ Python standard library.
   and note text.
 - Keep a dated history of each application's status changes, and undo a change
   made by mistake.
-- Keep dated notes on each application, such as who you spoke to and what comes next.
+- Keep dated notes on each application, such as who you spoke to and what comes
+  next, and correct or remove them later.
 - Summarize your search: statuses, response and interview rates, and how long
-  employers take to respond.
+  employers take to respond, for any date range and by company or month.
 - Correct details, archive applications you no longer want to see, or delete mistakes.
 - Export to CSV for a spreadsheet, and import from one.
 - Back up everything, including history, notes, and archive dates, to a JSON
@@ -152,8 +153,9 @@ the same day are kept in the order they were entered.
 
 The history starts with the submission date. Applications saved before history
 was kept, or imported with a status other than `applied`, show that status with
-the date `unknown` until it next changes. Archiving does not change the history,
-and deleting an application deletes its history.
+the date `unknown` until it next changes. A saved status that is not the last
+change entered is shown the same way, and `check` reports it. Archiving does
+not change the history, and deleting an application deletes its history.
 
 ### Undoing a status change
 
@@ -191,25 +193,45 @@ python3 applytrack.py notes 1
 
 ```text
 #1  Example Company — Software Engineer
-    2026-09-03  Recruiter call with Sam; take-home due Friday.
-    2026-09-05  Sent the take-home.
+    1  2026-09-03  Recruiter call with Sam; take-home due Friday.
+    2  2026-09-05  Sent the take-home.
 ```
 
 `note` adds a note to an application, dated today unless `--on` gives the day it
 is about. The date cannot be in the future but can be before the submission date,
 for example a conversation with a referrer. The text is trimmed and cannot be blank.
 `notes` shows an application's notes oldest first, with notes from the same day in
-the order they were added. A note spanning several lines keeps its line breaks,
-and control characters are escaped as in `list`.
+the order they were added, each with its number. A note spanning several lines
+keeps its line breaks, and control characters are escaped as in `list`.
 
-Archived applications can have notes added and shown. Deleting an application
-deletes its notes.
+```sh
+python3 applytrack.py edit-note 1 1 --text "Recruiter call with Sam Lee; take-home due Friday."
+python3 applytrack.py edit-note 1 2 --on 2026-09-04
+python3 applytrack.py delete-note 1 2
+```
+
+`edit-note ID NUMBER` corrects a note's text, its date, or both, using the number
+`notes` shows. The new values follow the same rules as `note`, and an invalid edit
+changes nothing. Notes stay in date order, so a new date can move a note; `edit-note`
+says when it does, with the note's new number. Numbers belong to one application
+and are not stored, so they are the same after a backup is restored, but they can
+change when another note is added, moved, or deleted. Run `notes` again before
+editing if you are unsure.
+
+`delete-note ID NUMBER` shows the note and asks for confirmation like `delete`:
+only `y` or `yes` deletes it, and `--yes` skips the question. Later notes move up
+one number. If the number refers to a different note by the time you answer,
+because another command changed the notes in between, nothing is deleted.
+
+Archived applications can have notes added, edited, and shown. Deleting an
+application deletes its notes.
 
 ### Summary statistics
 
 ```sh
 python3 applytrack.py stats
 python3 applytrack.py stats --since 2026-09-01
+python3 applytrack.py stats --since 2026-09-01 --until 2026-09-30
 ```
 
 ```text
@@ -225,8 +247,12 @@ Days to first response: median 12, fastest 3, slowest 21 (from 2 responses)
 ```
 
 `stats` counts every application, archived ones included, since archiving tidies
-lists but does not change what happened. `--since` counts only applications
-submitted on or after a date.
+lists but does not change what happened. `--since` and `--until` count only
+applications submitted on or after and on or before a date; both days are
+included, and they can be combined to look at one week or month. The range picks
+applications by submission date only: a response that arrived after `--until`
+still counts, so an earlier period is not made to look quieter than it was. A
+`--since` after `--until` is an error.
 
 An application has a response once it reaches `interviewing`, `offer`, or
 `rejected`, and an interview once it reaches `interviewing` or `offer`. These come
@@ -239,6 +265,29 @@ Days to first response run from the submission date to the first response in the
 history. Responses whose date is `unknown`, from before history was kept or from
 an import, count toward the response rate but not the timing, and the summary says
 how many were left out. The line is omitted when there are no responses.
+
+`--by company` or `--by month` adds a table after the summary, with each group's
+applications, responses, interviews, and median days to a first response:
+
+```sh
+python3 applytrack.py stats --by company
+python3 applytrack.py stats --by month --since 2026-08-01
+```
+
+```text
+Company          Applications  Responses  Interviews  Median days
+Example Labs                2   2 (100%)     1 (50%)          9.5
+Example Company             1   1 (100%)    1 (100%)           15
+Other Co                    1     0 (0%)      0 (0%)            -
+```
+
+Company names that differ only in case are one company, shown as most recently
+entered, and companies with the most applications come first. Months are the
+submission month, oldest first, so you can see whether replies are getting faster
+or a change to your résumé made a difference. The groups add up to the summary
+above them and follow `--since` and `--until`. Archived applications are included
+as in the summary. `-` means no response in that group has a recorded date. Names
+longer than 30 characters are shortened with `…`.
 
 ### Archiving and deleting
 
@@ -364,6 +413,39 @@ indented UTF-8 JSON:
 }
 ```
 
+### Checking the database
+
+```sh
+python3 applytrack.py check
+```
+
+```text
+Schema version 1.
+Applications: 4. Status changes: 2. Notes: 3.
+No problems found.
+```
+
+`check` reads the database and reports inconsistencies the other commands
+cannot create. It names a blank company, role, or note, a status outside the
+five, a date that is not a real `YYYY-MM-DD` day, a status change dated before
+the application's submission or before a change that was entered earlier, a
+status change that repeats the status entered immediately before it, a saved
+status that is not the last status change entered for that application, and a
+status change or note whose application is gone. It also runs SQLite's
+integrity check, which reports a broken constraint or a damaged file. Nothing
+is written. `check` exits with status 1 when it finds a problem, and the report
+goes to standard output.
+
+A follow-up saved before it had to fall on or after the submission date is not
+reported, and neither is a status that has no history: that is how an import,
+or a database from before history was kept, looks. Dates after today are not
+reported either, since a backup from another computer may contain them. Going
+back to an earlier status is not reported when another status was entered in
+between. `update` does not record a status the application already has, so a
+second entry of that same status is a problem. When history does exist and does
+not end with the saved status, `history` shows that status as `unknown`, just
+as it does for an import; `check` names that case.
+
 ## Data
 
 The default database is `.local/applications.sqlite3` at the top of the checkout,
@@ -388,6 +470,12 @@ status, company, and role can be updated as usual. The rule applies the next tim
 either date is changed, so fix one with `update ID --follow-up DATE`,
 `--clear-follow-up`, or an `--applied-on` no later than the follow-up.
 
+The database records a schema version. Opening one written by a newer
+ApplyTrack stops without changing it, and says to update ApplyTrack; an older
+database is still upgraded as described above, then marked with the version
+this ApplyTrack knows. `check` prints the version. It is SQLite's own
+`user_version`, so it is not one of the tables.
+
 ## Design
 
 ```text
@@ -396,8 +484,9 @@ applytrack/
   validation.py       statuses and the date and text rules shared by every command
   storage.py          SQLite schema, automatic upgrades, and record operations
   history.py          dated status changes and the timeline shown by history
-  notes.py            dated notes added by note, shown by notes, and matched by --search
-  stats.py            the status, response, and timing summary shown by stats
+  notes.py            dated notes: numbering, edits, deletion, and matching for --search
+  stats.py            the status, response, and timing summary shown by stats, and
+                      its breakdown by company or month
   csv_io.py           CSV export and import
   backup.py           JSON backups of the whole database, and restoring them
   backup_check.py     reading a backup and checking every value before a restore
@@ -409,6 +498,11 @@ tests/                unittest suite, one file per area
 - **SQLite:** durable local storage without running a server. One table holds
   applications, and two more hold their status changes and notes. A shared or web
   version would need a different storage and access design.
+- **Schema version:** `connect` marks the database with the schema it understands
+  and refuses to open one written by a newer ApplyTrack, without changing it.
+  `check` reports rows that the other commands could not have saved, including
+  a history that does not end with the saved status and a status entered twice
+  in a row.
 - **Storage is separate from the interface:** `storage` and `csv_io` raise
   `ValueError` for invalid input and never print. `cli` turns errors into an
   `Error: ...` message on stderr with exit status 1.
@@ -448,11 +542,12 @@ Install it, for example in a virtual environment, and run `ruff check .`.
 The tests use temporary databases and cover persistence across connections,
 due-date boundaries, validation and rejected changes, search of names, roles, and
 notes, CSV quoting and round trips, imports, deletion prompts, archiving, status
-history, notes, summary statistics, JSON backup round trips and rejected backups,
-follow-up dates checked against submission dates, ID reuse, and upgrading
-databases from earlier versions, including failed upgrades. GitHub Actions runs the
-tests on Python 3.10 and 3.14 and `ruff check` for pushes to `main` and for pull
-requests.
+history, notes and their numbering, edits, and deletion, summary statistics with
+date ranges and breakdowns by company and month, JSON backup round trips and
+rejected backups, follow-up dates checked against submission dates, ID reuse,
+upgrading databases from earlier versions, including failed upgrades, and the
+inconsistencies `check` reports. GitHub Actions runs the tests on Python 3.10 and
+3.14 and `ruff check` for pushes to `main` and for pull requests.
 
 ## Limitations
 
@@ -469,14 +564,16 @@ requests.
   Only the latest change can be removed, with `undo-status`; an earlier one is
   corrected by undoing back to it. Backups do not keep the status each change
   replaced.
-- Notes are plain text with a date. A note cannot be edited or removed except by
-  deleting the application.
+- Notes are plain text with a date. Editing or deleting a note keeps no copy of
+  the earlier text, so run `backup` first if you may want it back.
 - `--search` matches literal text, not word stems or spelling variants, and
   several terms all have to match; there is no "either" search. It does not look
   at statuses or dates, which have their own filters. It reads every note on each
   search, which is fast for a personal job search but has no full-text index.
-- `stats` has no end date or per-company breakdown, and its timing covers only
-  responses recorded with a date.
+- `stats` timing covers only responses recorded with a date. The breakdown has no
+  per-role grouping, and companies are matched by exact name apart from case, so
+  `Example Labs` and `Example Labs Inc.` are separate rows. Output is for reading,
+  not a machine-readable format.
 - ApplyTrack is meant to be run from a checkout and is not published as a package.
   The default database location assumes a checkout, so pass `--database` if you
   install it with `pip`.

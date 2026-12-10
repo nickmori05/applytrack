@@ -12,8 +12,9 @@ from .backup import restore_backup, save_backup, snapshot, write_backup
 from .backup_check import read_backup, record_counts
 from .csv_io import export_csv, import_csv
 from .history import status_changes, timeline
+from .integrity import check_database, check_lines
 from .notes import application_notes, matching_notes
-from .stats import Summary, summarize
+from .stats import GROUPINGS, Summary, summarize, summarize_by
 from .storage import (
     add_application,
     add_note,
@@ -21,6 +22,9 @@ from .storage import (
     archived_count,
     connect,
     delete_application,
+    delete_note,
+    edit_note,
+    find_note,
     get_application,
     list_applications,
     restore_application,
@@ -43,19 +47,20 @@ def _summary(row: sqlite3.Row) -> str:
     return f"#{row['id']}  {_terminal_text(row['company'])} — {_terminal_text(row['role'])}"
 
 
-def note_lines(notes: list[sqlite3.Row]) -> list[str]:
+def note_lines(notes: list[sqlite3.Row], first_number: int = 1) -> list[str]:
     """Return the indented lines ``notes ID`` prints below the application.
 
-    Each note follows its date, and later lines of a multi-line note line up under
-    its first line.
+    Each note follows its number, counting from ``first_number``, and its date.
+    Later lines of a multi-line note line up under its first line.
     """
     if not notes:
         return ["    No notes yet. Add one with 'note'."]
+    width = len(str(first_number + len(notes) - 1))
     lines = []
-    for note in notes:
+    for number, note in enumerate(notes, start=first_number):
         first, *rest = (_terminal_text(line) for line in note["body"].replace("\r\n", "\n").split("\n"))
-        lines.append(f"    {note['noted_on']}  {first}")
-        lines.extend(f"    {'':10}  {line}".rstrip() for line in rest)
+        lines.append(f"    {number:>{width}}  {note['noted_on']}  {first}")
+        lines.extend(f"    {'':{width}}  {'':10}  {line}".rstrip() for line in rest)
     return lines
 
 
@@ -142,14 +147,23 @@ def _dated(days: tuple[int, ...], responded: int) -> str:
     return f"from {len(days)} of {responded} responses; the rest have no recorded date"
 
 
-def summary_lines(summary: Summary, since: str | None = None) -> list[str]:
+def _scope(since: str | None, until: str | None) -> str:
+    if since and until:
+        return f" submitted from {since} to {until}"
+    if since:
+        return f" submitted on or after {since}"
+    if until:
+        return f" submitted on or before {until}"
+    return ""
+
+
+def summary_lines(summary: Summary, since: str | None = None, until: str | None = None) -> list[str]:
     """Return the lines ``stats`` prints for a summary of at least one application.
 
-    ``since`` is the submission date the summary was limited to, if any.
+    ``since`` and ``until`` are the submission dates the summary was limited to, if any.
     """
     archived = f" ({summary.archived} archived)" if summary.archived else ""
-    scope = f" submitted on or after {since}" if since else ""
-    lines = [f"Applications{scope}: {summary.total}{archived}"]
+    lines = [f"Applications{_scope(since, until)}: {summary.total}{archived}"]
     lines.extend(f"    {status:<12}  {count}" for status, count in summary.by_status.items())
     lines.append(f"Responses: {_share(summary.responded, summary.total)}")
     lines.append(f"Interviews: {_share(summary.interviewed, summary.total)}")
@@ -159,6 +173,37 @@ def summary_lines(summary: Summary, since: str | None = None) -> list[str]:
                      f" ({_dated(days, summary.responded)})")
     elif summary.responded:
         lines.append("Days to first response: no response dates recorded yet")
+    return lines
+
+
+BREAKDOWN_LABEL_WIDTH = 30
+
+
+def _shortened(label: str) -> str:
+    label = _terminal_text(label)
+    return label if len(label) <= BREAKDOWN_LABEL_WIDTH else label[:BREAKDOWN_LABEL_WIDTH - 1] + "…"
+
+
+def _count_share(count: int, total: int) -> str:
+    return f"{count} ({count / total:.0%})"
+
+
+def breakdown_lines(groups: list[tuple[str, Summary]], by: str) -> list[str]:
+    """Return the table ``stats --by`` prints: one row per group, with a header row.
+
+    Each row has the group's applications, responses, interviews, and median days
+    to a first response, or ``-`` when no response in the group has a date.
+    Labels longer than 30 characters are cut, ending in ``…``.
+    """
+    labels = [_shortened(label) for label, _ in groups]
+    width = max(len(by), *(len(label) for label in labels))
+    lines = [f"{by.capitalize():<{width}}  Applications  Responses  Interviews  Median days"]
+    for label, (_, summary) in zip(labels, groups, strict=True):
+        days = f"{median(summary.response_days):g}" if summary.response_days else "-"
+        lines.append(
+            f"{label:<{width}}  {summary.total:>12}  {_count_share(summary.responded, summary.total):>9}"
+            f"  {_count_share(summary.interviewed, summary.total):>10}  {days:>11}"
+        )
     return lines
 
 
@@ -197,6 +242,8 @@ def parser() -> argparse.ArgumentParser:
     importing.add_argument("file", help="CSV file to read, or - for standard input")
     importing.add_argument("--dry-run", action="store_true", help="Check the file without saving anything")
 
+    commands.add_parser("check", help="Report blank text, bad dates, and other inconsistencies in the database")
+
     update = commands.add_parser("update", help="Change an application's details, status, or follow-up")
     update.add_argument("id", type=int, help="Application ID")
     update.add_argument("--company", help="Correct the company name")
@@ -211,6 +258,9 @@ def parser() -> argparse.ArgumentParser:
 
     stats = commands.add_parser("stats", help="Summarize statuses, responses, and time to respond")
     stats.add_argument("--since", metavar="YYYY-MM-DD", help="Only count applications submitted on or after this date")
+    stats.add_argument("--until", metavar="YYYY-MM-DD", help="Only count applications submitted on or before this date")
+    stats.add_argument("--by", choices=tuple(GROUPINGS),
+                       help="Also break the summary down by company or by month of submission")
 
     history = commands.add_parser("history", help="Show the dates an application's status changed")
     history.add_argument("id", type=int, help="Application ID")
@@ -225,6 +275,17 @@ def parser() -> argparse.ArgumentParser:
 
     notes = commands.add_parser("notes", help="Show an application's notes")
     notes.add_argument("id", type=int, help="Application ID")
+
+    edit = commands.add_parser("edit-note", help="Correct the text or date of a note")
+    edit.add_argument("id", type=int, help="Application ID")
+    edit.add_argument("number", type=int, help="Note number, as shown by notes")
+    edit.add_argument("--text", help="Replace the note's text")
+    edit.add_argument("--on", metavar="YYYY-MM-DD", help="Replace the day the note is about")
+
+    delete_note = commands.add_parser("delete-note", help="Permanently remove a note")
+    delete_note.add_argument("id", type=int, help="Application ID")
+    delete_note.add_argument("number", type=int, help="Note number, as shown by notes")
+    delete_note.add_argument("--yes", action="store_true", help="Delete without asking for confirmation")
 
     backup = commands.add_parser("backup", help="Save everything, including history and notes, to a JSON file")
     backup.add_argument("file", help="JSON file to write, or - for standard output")
@@ -251,6 +312,12 @@ def _add(connection: sqlite3.Connection, args: argparse.Namespace) -> int:
                                      applied_on=args.applied_on)
     print(f"Added application #{application_id}.")
     return 0
+
+
+def _check(connection: sqlite3.Connection, args: argparse.Namespace) -> int:
+    report = check_database(connection)
+    print("\n".join(_terminal_text(line) for line in check_lines(report)))
+    return 1 if report.problems else 0
 
 
 def _list(connection: sqlite3.Connection, args: argparse.Namespace) -> int:
@@ -291,11 +358,14 @@ def _update(connection: sqlite3.Connection, args: argparse.Namespace) -> int:
 
 
 def _stats(connection: sqlite3.Connection, args: argparse.Namespace) -> int:
-    summary = summarize(connection, since=args.since)
+    summary = summarize(connection, since=args.since, until=args.until)
     if summary.total:
-        print("\n".join(summary_lines(summary, args.since)))
-    elif args.since:
-        print(f"No applications submitted on or after {args.since}.")
+        print("\n".join(summary_lines(summary, args.since, args.until)))
+        if args.by:
+            print()
+            print("\n".join(breakdown_lines(summarize_by(connection, args.by, args.since, args.until), args.by)))
+    elif args.since or args.until:
+        print(f"No applications{_scope(args.since, args.until)}.")
     else:
         print("No applications yet. Add your first with 'add'.")
     return 0
@@ -325,6 +395,26 @@ def _notes(connection: sqlite3.Connection, args: argparse.Namespace) -> int:
     row = get_application(connection, args.id)
     print(_summary(row))
     print("\n".join(note_lines(application_notes(connection, args.id))))
+    return 0
+
+
+def _edit_note(connection: sqlite3.Connection, args: argparse.Namespace) -> int:
+    number = edit_note(connection, args.id, args.number, args.text, args.on)
+    moved = f"; it is now note {number}" if number != args.number else ""
+    print(f"Updated note {args.number} of application #{args.id}{moved}.")
+    return 0
+
+
+def _delete_note(connection: sqlite3.Connection, args: argparse.Namespace) -> int:
+    note = find_note(connection, args.id, args.number)
+    if not args.yes:
+        print(_summary(get_application(connection, args.id)))
+        print("\n".join(note_lines([note], args.number)))
+        if not _confirmed(f"Delete note {args.number}? [y/N] "):
+            print("Nothing deleted.", file=sys.stderr)
+            return 1
+    delete_note(connection, args.id, args.number, expected_id=note["id"])
+    print(f"Deleted note {args.number} of application #{args.id}.")
     return 0
 
 
@@ -373,6 +463,7 @@ def _delete(connection: sqlite3.Connection, args: argparse.Namespace) -> int:
 
 COMMANDS = {
     "add": _add,
+    "check": _check,
     "list": _list,
     "export": _export,
     "import": _import,
@@ -382,6 +473,8 @@ COMMANDS = {
     "stats": _stats,
     "note": _note,
     "notes": _notes,
+    "edit-note": _edit_note,
+    "delete-note": _delete_note,
     "backup": _backup,
     "restore-backup": _restore_backup,
     "archive": _archive,
