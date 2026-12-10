@@ -137,8 +137,9 @@ the same day are kept in the order they were entered.
 
 The history starts with the submission date. Applications saved before history
 was kept, or imported with a status other than `applied`, show that status with
-the date `unknown` until it next changes. Archiving does not change the history,
-and deleting an application deletes its history.
+the date `unknown` until it next changes. A saved status that is not the last
+change entered is shown the same way, and `check` reports it. Archiving does
+not change the history, and deleting an application deletes its history.
 
 ### Notes
 
@@ -342,6 +343,39 @@ indented UTF-8 JSON:
 }
 ```
 
+### Checking the database
+
+```sh
+python3 applytrack.py check
+```
+
+```text
+Schema version 1.
+Applications: 4. Status changes: 2. Notes: 3.
+No problems found.
+```
+
+`check` reads the database and reports inconsistencies the other commands
+cannot create. It names a blank company, role, or note, a status outside the
+five, a date that is not a real `YYYY-MM-DD` day, a status change dated before
+the application's submission or before a change that was entered earlier, a
+status change that repeats the status entered immediately before it, a saved
+status that is not the last status change entered for that application, and a
+status change or note whose application is gone. It also runs SQLite's
+integrity check, which reports a broken constraint or a damaged file. Nothing
+is written. `check` exits with status 1 when it finds a problem, and the report
+goes to standard output.
+
+A follow-up saved before it had to fall on or after the submission date is not
+reported, and neither is a status that has no history: that is how an import,
+or a database from before history was kept, looks. Dates after today are not
+reported either, since a backup from another computer may contain them. Going
+back to an earlier status is not reported when another status was entered in
+between. `update` does not record a status the application already has, so a
+second entry of that same status is a problem. When history does exist and does
+not end with the saved status, `history` shows that status as `unknown`, just
+as it does for an import; `check` names that case.
+
 ## Data
 
 The default database is `.local/applications.sqlite3` at the top of the checkout,
@@ -366,6 +400,12 @@ status, company, and role can be updated as usual. The rule applies the next tim
 either date is changed, so fix one with `update ID --follow-up DATE`,
 `--clear-follow-up`, or an `--applied-on` no later than the follow-up.
 
+The database records a schema version. Opening one written by a newer
+ApplyTrack stops without changing it, and says to update ApplyTrack; an older
+database is still upgraded as described above, then marked with the version
+this ApplyTrack knows. `check` prints the version. It is SQLite's own
+`user_version`, so it is not one of the tables.
+
 ## Design
 
 ```text
@@ -387,6 +427,11 @@ tests/                unittest suite, one file per area
 - **SQLite:** durable local storage without running a server. One table holds
   applications, and two more hold their status changes and notes. A shared or web
   version would need a different storage and access design.
+- **Schema version:** `connect` marks the database with the schema it understands
+  and refuses to open one written by a newer ApplyTrack, without changing it.
+  `check` reports rows that the other commands could not have saved, including
+  a history that does not end with the saved status and a status entered twice
+  in a row.
 - **Storage is separate from the interface:** `storage` and `csv_io` raise
   `ValueError` for invalid input and never print. `cli` turns errors into an
   `Error: ...` message on stderr with exit status 1.
@@ -428,9 +473,9 @@ due-date boundaries, validation and rejected changes, search of names, roles, an
 notes, CSV quoting and round trips, imports, deletion prompts, archiving, status
 history, notes and their numbering, edits, and deletion, summary statistics, JSON
 backup round trips and rejected backups, follow-up dates checked against submission
-dates, ID reuse, and upgrading databases from earlier versions, including failed
-upgrades. GitHub Actions runs the tests on Python 3.10 and 3.14 and `ruff check`
-for pushes to `main` and for pull requests.
+dates, ID reuse, upgrading databases from earlier versions, including failed
+upgrades, and the inconsistencies `check` reports. GitHub Actions runs the tests on
+Python 3.10 and 3.14 and `ruff check` for pushes to `main` and for pull requests.
 
 ## Limitations
 
